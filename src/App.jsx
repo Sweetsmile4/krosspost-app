@@ -5,41 +5,20 @@ import {
   CheckCircle2, Circle, Package, X, RotateCcw, ExternalLink, Smartphone, Lock, Unlock
 } from "lucide-react";
 
-// --- window.storage polyfill -------------------------------------------
-// The original code was built for Claude's artifact sandbox, which provides
-// a `window.storage` key-value API for free. A normal browser doesn't have
-// that, so this polyfill backs it with localStorage instead. This means
-// data lives per browser/device only — the owner's Editor changes and any
-// visitor's submitted leads stay on the device that made them. Good enough
-// to try the whole flow end to end; swap this for a real backend (e.g.
-// Supabase, Firebase, or your own API) before relying on it in production
-// so leads from any visitor's phone actually reach your Dashboard.
-if (typeof window !== "undefined" && !window.storage) {
-  const prefix = "kp:";
-  window.storage = {
-    async get(key) {
-      const raw = localStorage.getItem(prefix + key);
-      if (raw === null) throw new Error("Key not found: " + key);
-      return { key, value: raw, shared: false };
-    },
-    async set(key, value) {
-      localStorage.setItem(prefix + key, value);
-      return { key, value, shared: false };
-    },
-    async delete(key) {
-      localStorage.removeItem(prefix + key);
-      return { key, deleted: true, shared: false };
-    },
-    async list(prefixFilter = "") {
-      const keys = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (k && k.startsWith(prefix + prefixFilter)) keys.push(k.slice(prefix.length));
-      }
-      return { keys, shared: false };
-    },
-  };
-}
+create table if not exists kp_storage (
+  key text primary key,
+  value text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table kp_storage enable row level security;
+
+-- Solo-seller MVP: anyone with the public anon key can read/write.
+-- Fine for one seller's own page; tighten before multi-tenant use.
+create policy "public read"   on kp_storage for select using (true);
+create policy "public insert" on kp_storage for insert with check (true);
+create policy "public update" on kp_storage for update using (true);
+create policy "public delete" on kp_storage for delete using (true);
 // -------------------------------------------------------------------------
 
 const DEFAULT_STATE = {
