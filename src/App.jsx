@@ -5,20 +5,7 @@ import {
   CheckCircle2, Circle, Package, X, RotateCcw, ExternalLink, Smartphone, Lock, Unlock
 } from "lucide-react";
 
-create table if not exists kp_storage (
-  key text primary key,
-  value text not null,
-  updated_at timestamptz not null default now()
-);
 
-alter table kp_storage enable row level security;
-
--- Solo-seller MVP: anyone with the public anon key can read/write.
--- Fine for one seller's own page; tighten before multi-tenant use.
-create policy "public read"   on kp_storage for select using (true);
-create policy "public insert" on kp_storage for insert with check (true);
-create policy "public update" on kp_storage for update using (true);
-create policy "public delete" on kp_storage for delete using (true);
 // -------------------------------------------------------------------------
 
 const DEFAULT_STATE = {
