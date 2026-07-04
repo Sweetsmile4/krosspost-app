@@ -5,6 +5,35 @@ import {
   CheckCircle2, Circle, Package, X, RotateCcw, ExternalLink, Smartphone, Lock, Unlock
 } from "lucide-react";
 
+import { createClient } from '@supabase/supabase-js';
+
+const supabase = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL,
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+);
+
+function App() {
+  const [data, setData] = useState([]);
+
+  useEffect(() => {
+    const fetchData = async () => {
+      const { data, error } = await supabase
+        .from('kp_storage')
+        .select('*');
+      if (error) console.error(error);
+      else setData(data);
+    };
+    fetchData();
+  }, []);
+
+  return (
+    <div>
+      {data.map(item => (
+        <p key={item.key}>{item.value}</p>
+      ))}
+    </div>
+  );
+}
 
 // -------------------------------------------------------------------------
 
