@@ -2,7 +2,8 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import {
   MessageCircle, Send, Phone, ClipboardList, Star, FileText, Link as LinkIcon,
   QrCode, Settings2, BarChart3, Plus, Trash2, ArrowUp, ArrowDown, Eye, EyeOff,
-  CheckCircle2, Circle, Package, X, RotateCcw, ExternalLink, Smartphone, Lock, Unlock
+  CheckCircle2, Circle, Package, X, RotateCcw, ExternalLink, Smartphone, Lock, Unlock,
+  Save, RefreshCw
 } from "lucide-react";
 
 import { createClient } from '@supabase/supabase-js';
@@ -11,29 +12,6 @@ const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL,
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
 );
-
-function App() {
-  const [data, setData] = useState([]);
-
-  useEffect(() => {
-    const fetchData = async () => {
-      const { data, error } = await supabase
-        .from('kp_storage')
-        .select('*');
-      if (error) console.error(error);
-      else setData(data);
-    };
-    fetchData();
-  }, []);
-
-  return (
-    <div>
-      {data.map(item => (
-        <p key={item.key}>{item.value}</p>
-      ))}
-    </div>
-  );
-}
 
 // -------------------------------------------------------------------------
 
@@ -70,21 +48,63 @@ const ACCENTS = {
   ink: { name: "Ink black", val: "#2b241d", soft: "#e6e1d6" },
 };
 
-function useDebouncedSave(state, ready) {
+// Helper function to get storage key for a specific user
+const getStorageKey = (slug) => `kp-app-state-${slug || 'default'}`;
+
+function useDebouncedSave(state, ready, slug) {
   const timer = useRef(null);
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || !slug) return;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(async () => {
       try {
-        await window.storage.set("kp-app-state", JSON.stringify(state));
+        await saveToSupabase(slug, state);
       } catch (e) {
         console.error("save failed", e);
       }
     }, 400);
     return () => clearTimeout(timer.current);
-  }, [state, ready]);
+  }, [state, ready, slug]);
 }
+
+// Save to Supabase
+const saveToSupabase = async (slug, state) => {
+  try {
+    const { error } = await supabase
+      .from('kp_storage')
+      .upsert(
+        { 
+          key: getStorageKey(slug), 
+          value: JSON.stringify(state),
+          updated_at: new Date().toISOString()
+        },
+        { onConflict: 'key' }
+      );
+    
+    if (error) throw error;
+    return true;
+  } catch (error) {
+    console.error('Error saving to Supabase:', error);
+    throw error;
+  }
+};
+
+// Load from Supabase
+const loadFromSupabase = async (slug) => {
+  try {
+    const { data, error } = await supabase
+      .from('kp_storage')
+      .select('value')
+      .eq('key', getStorageKey(slug))
+      .single();
+    
+    if (error) throw error;
+    return data ? JSON.parse(data.value) : null;
+  } catch (error) {
+    console.error('Error loading from Supabase:', error);
+    return null;
+  }
+};
 
 export default function App() {
   const [state, setState] = useState(DEFAULT_STATE);
@@ -92,12 +112,12 @@ export default function App() {
   const [tab, setTab] = useState("page");
   const [toast, setToast] = useState(null);
   const [enquiryOpen, setEnquiryOpen] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveStatus, setSaveStatus] = useState(null); // 'idle' | 'saving' | 'saved' | 'error'
   const viewedRef = useRef(false);
 
-  // Owner-only gate for Editor & Dashboard. Unlocking is session-only —
-  // it resets to locked every time the page loads, which is what you want
-  // for a link anyone can click from an Instagram bio.
-  const [ownerPin, setOwnerPin] = useState(null); // null until loaded; "" means no pin set yet
+  // Owner-only gate
+  const [ownerPin, setOwnerPin] = useState(null);
   const [pinLoaded, setPinLoaded] = useState(false);
   const [unlocked, setUnlocked] = useState(false);
   const [showLock, setShowLock] = useState(false);
@@ -105,16 +125,33 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const res = await window.storage.get("kp-app-state", false);
-        if (res && res.value) {
-          const parsed = JSON.parse(res.value);
-          setState({ ...DEFAULT_STATE, ...parsed, profile: { ...DEFAULT_STATE.profile, ...parsed.profile }, blocks: { ...DEFAULT_STATE.blocks, ...parsed.blocks } });
+        // Try to load from Supabase first
+        const savedState = await loadFromSupabase(DEFAULT_STATE.profile.slug);
+        if (savedState) {
+          setState({ ...DEFAULT_STATE, ...savedState, 
+            profile: { ...DEFAULT_STATE.profile, ...savedState.profile },
+            blocks: { ...DEFAULT_STATE.blocks, ...savedState.blocks }
+          });
         }
       } catch (e) {
-        // no saved state yet, use defaults
+        console.error('Failed to load from Supabase:', e);
+        // Fallback to localStorage
+        try {
+          const res = await window.storage.get("kp-app-state", false);
+          if (res && res.value) {
+            const parsed = JSON.parse(res.value);
+            setState({ ...DEFAULT_STATE, ...parsed, 
+              profile: { ...DEFAULT_STATE.profile, ...parsed.profile },
+              blocks: { ...DEFAULT_STATE.blocks, ...parsed.blocks }
+            });
+          }
+        } catch (e2) {
+          // Use defaults
+        }
       } finally {
         setReady(true);
       }
+      
       try {
         const pinRes = await window.storage.get("kp-owner-pin", false);
         setOwnerPin(pinRes && pinRes.value ? pinRes.value : "");
@@ -126,12 +163,72 @@ export default function App() {
     })();
   }, []);
 
-  // Anyone landing on this link only ever sees the Bio page unless unlocked.
+  // Auto-save when state changes (debounced)
+  useEffect(() => {
+    if (!ready) return;
+    const timer = setTimeout(async () => {
+      if (state.profile.slug) {
+        try {
+          await saveToSupabase(state.profile.slug, state);
+          setSaveStatus('saved');
+        } catch (e) {
+          setSaveStatus('error');
+          console.error('Auto-save failed:', e);
+        }
+      }
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [state, ready]);
+
+  // Manual save function
+  const handleManualSave = useCallback(async () => {
+    if (!state.profile.slug) {
+      showToast('Please set a page slug first');
+      return;
+    }
+    
+    setIsSaving(true);
+    setSaveStatus('saving');
+    
+    try {
+      await saveToSupabase(state.profile.slug, state);
+      setSaveStatus('saved');
+      showToast('✅ Changes saved successfully!');
+    } catch (error) {
+      setSaveStatus('error');
+      showToast('❌ Failed to save changes. Please try again.');
+    } finally {
+      setIsSaving(false);
+    }
+  }, [state]);
+
+  // Force re-sync from database
+  const handleRefresh = useCallback(async () => {
+    if (!state.profile.slug) {
+      showToast('Please set a page slug first');
+      return;
+    }
+    
+    try {
+      const savedState = await loadFromSupabase(state.profile.slug);
+      if (savedState) {
+        setState({ ...DEFAULT_STATE, ...savedState,
+          profile: { ...DEFAULT_STATE.profile, ...savedState.profile },
+          blocks: { ...DEFAULT_STATE.blocks, ...savedState.blocks }
+        });
+        showToast('✅ Refreshed from database');
+        setSaveStatus('saved');
+      } else {
+        showToast('No saved data found');
+      }
+    } catch (error) {
+      showToast('❌ Failed to refresh');
+    }
+  }, [state.profile.slug]);
+
   useEffect(() => {
     if (!unlocked && tab !== "page") setTab("page");
   }, [unlocked, tab]);
-
-  useDebouncedSave(state, ready);
 
   const showToast = useCallback((msg) => {
     setToast(msg);
@@ -156,7 +253,10 @@ export default function App() {
   const resetAll = async () => {
     if (!confirm("Reset everything back to the sample seller? This clears your edits, leads, and analytics.")) return;
     setState(DEFAULT_STATE);
-    try { await window.storage.set("kp-app-state", JSON.stringify(DEFAULT_STATE)); } catch (e) {}
+    try { 
+      await saveToSupabase(DEFAULT_STATE.profile.slug, DEFAULT_STATE);
+      await window.storage.set("kp-app-state", JSON.stringify(DEFAULT_STATE));
+    } catch (e) {}
     showToast("Reset to sample data");
   };
 
@@ -237,10 +337,50 @@ export default function App() {
         .kp-phone-screen{
           border:1px solid var(--kraft-deep); border-radius:18px; padding:18px 14px 16px; min-height:480px;
         }
-        /* On a real phone (which is how everyone will actually open this from
-           an Instagram bio link) the mockup bezel would just be a fake phone
-           drawn inside the real one — so it drops away and the page fills
-           the whole screen instead. */
+        .kp-save-btn {
+          background: var(--accent);
+          color: var(--paper-white);
+          border: none;
+          border-radius: 6px;
+          padding: 10px 20px;
+          font-weight: 600;
+          font-size: 13px;
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          transition: all 0.2s ease;
+          font-family: 'JetBrains Mono', monospace;
+        }
+        .kp-save-btn:hover:not(:disabled) {
+          transform: translateY(-2px);
+          box-shadow: 0 4px 12px rgba(0,0,0,0.1);
+        }
+        .kp-save-btn:disabled {
+          opacity: 0.6;
+          cursor: not-allowed;
+        }
+        .kp-save-status {
+          font-family: 'JetBrains Mono', monospace;
+          font-size: 11px;
+          padding: 4px 12px;
+          border-radius: 4px;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .kp-save-status.saved {
+          background: #e6f4ea;
+          color: #1e7e34;
+        }
+        .kp-save-status.error {
+          background: #fce8e6;
+          color: #c62828;
+        }
+        .kp-save-status.saving {
+          background: #e3f2fd;
+          color: #0d47a1;
+        }
         @media (max-width:480px){
           .kp-root{ padding:14px 10px 28px; }
           .kp-page-outer{ display:block; }
@@ -255,8 +395,7 @@ export default function App() {
         @media (prefers-reduced-motion: reduce){ .kp-tab{ transition:none; } }
       `}</style>
 
-      {/* Header — owner-only chrome. A visitor who just tapped your Instagram
-          link never sees this: they land straight on the clean bio page below. */}
+      {/* Header */}
       {unlocked && (
         <div className="max-w-5xl mx-auto mb-6 flex flex-wrap items-end justify-between gap-4">
           <div>
@@ -264,9 +403,11 @@ export default function App() {
               <Package size={20} style={{ color: "var(--accent)" }} />
               <h1 className="kp-display" style={{ fontSize: 22, fontWeight: 700 }}>KrossPost</h1>
             </div>
-            <p className="kp-mono" style={{ fontSize: 11, color: "#7a6f5c" }}>krosspost.ai/{state.profile.slug || "yourname"} · owner view</p>
+            <p className="kp-mono" style={{ fontSize: 11, color: "#7a6f5c" }}>
+              krosspost.ai/{state.profile.slug || "yourname"} · owner view
+            </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button className={`kp-tab ${tab === "page" ? "active" : ""}`} onClick={() => setTab("page")}>
               <Smartphone size={13} /> Bio page
             </button>
@@ -276,7 +417,7 @@ export default function App() {
             <button className={`kp-tab ${tab === "dashboard" ? "active" : ""}`} onClick={() => setTab("dashboard")}>
               <BarChart3 size={13} /> Dashboard
             </button>
-            <button className="kp-tab" onClick={() => { setUnlocked(false); setTab("page"); }} title="Lock owner tools again">
+            <button className="kp-tab" onClick={() => { setUnlocked(false); setTab("page"); }}>
               <Unlock size={13} /> Lock
             </button>
           </div>
@@ -294,12 +435,21 @@ export default function App() {
             toast={showToast}
           />
         )}
-        {tab === "editor" && unlocked && <Editor state={state} setState={setState} accent={accent} onReset={resetAll} />}
+        {tab === "editor" && unlocked && (
+          <Editor 
+            state={state} 
+            setState={setState} 
+            accent={accent} 
+            onReset={resetAll}
+            onSave={handleManualSave}
+            isSaving={isSaving}
+            saveStatus={saveStatus}
+            onRefresh={handleRefresh}
+          />
+        )}
         {tab === "dashboard" && unlocked && <Dashboard state={state} accent={accent} />}
       </div>
 
-      {/* The only trace of "owner tools" a visitor ever sees: a small,
-          low-key footer link — same idea as how real bio-link tools work. */}
       {!unlocked && (
         <div className="max-w-5xl mx-auto" style={{ textAlign: "center", marginTop: 28 }}>
           <button
@@ -346,7 +496,6 @@ export default function App() {
             registerClick("enquiry");
             setEnquiryOpen(false);
             showToast("Enquiry sent — stored in your lead inbox");
-            // simulate the lead flow pipeline described in section 3
             setTimeout(() => setState((s) => ({ ...s, leads: s.leads.map((l) => (l.id === id ? { ...l, status: "stored" } : l)) })), 500);
             setTimeout(() => setState((s) => ({ ...s, leads: s.leads.map((l) => (l.id === id ? { ...l, status: "synced" } : l)) })), 1800);
             setTimeout(() => {
@@ -396,9 +545,6 @@ function PublicPage({ state, accent, onView, onClick, openEnquiry, toast }) {
 
   return (
     <div className="flex justify-center kp-page-outer">
-      {/* Phone frame — this mockup bezel is only meant for previewing on a
-          desktop/tablet screen. On an actual phone it disappears (see the
-          .kp-phone-bezel media query) so the page just fills the real screen. */}
       <div className="mx-auto kp-phone-bezel">
         <div className="kp-phone-notch" />
         <div className="kp-phone-screen">
@@ -561,7 +707,7 @@ function LockModal({ hasPin, onClose, onSetPin, onSubmitPin, accent }) {
 }
 
 /* ---------------- EDITOR ---------------- */
-function Editor({ state, setState, accent, onReset }) {
+function Editor({ state, setState, accent, onReset, onSave, isSaving, saveStatus, onRefresh }) {
   const { profile, blocks, links } = state;
 
   const updateProfile = (patch) => setState((s) => ({ ...s, profile: { ...s.profile, ...patch } }));
@@ -579,8 +725,54 @@ function Editor({ state, setState, accent, onReset }) {
     return { ...s, links: arr };
   });
 
+  const getSaveStatusText = () => {
+    switch(saveStatus) {
+      case 'saving': return 'Saving...';
+      case 'saved': return '✓ Saved';
+      case 'error': return '✗ Error saving';
+      default: return 'Auto-save enabled';
+    }
+  };
+
+  const getSaveStatusClass = () => {
+    switch(saveStatus) {
+      case 'saving': return 'saving';
+      case 'saved': return 'saved';
+      case 'error': return 'error';
+      default: return '';
+    }
+  };
+
   return (
     <div className="flex flex-col gap-6">
+      {/* Save Bar */}
+      <div className="kp-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <button 
+            onClick={onSave} 
+            disabled={isSaving}
+            className="kp-save-btn"
+          >
+            <Save size={16} />
+            {isSaving ? 'Saving...' : 'Save Changes'}
+          </button>
+          <button 
+            onClick={onRefresh}
+            className="kp-save-btn"
+            style={{ background: 'var(--kraft-deep)', padding: '10px 16px' }}
+            title="Refresh from database"
+          >
+            <RefreshCw size={16} />
+          </button>
+        </div>
+        <div className={`kp-save-status ${getSaveStatusClass()}`}>
+          {saveStatus === 'saving' && <RefreshCw size={12} className="animate-spin" />}
+          {saveStatus === 'saved' && <CheckCircle2 size={12} />}
+          {saveStatus === 'error' && <X size={12} />}
+          {getSaveStatusText()}
+        </div>
+      </div>
+
       <div className="kp-card p-5">
         <h3 className="kp-display" style={{ fontSize: 15, marginBottom: 12 }}>Profile</h3>
         <div className="grid md:grid-cols-2 gap-4">
